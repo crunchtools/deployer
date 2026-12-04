@@ -17,30 +17,32 @@ something quietly.
    differ, and that gap is exactly how a surprise gets deployed. The gateway
    once ran 6.8.0 while ``:latest`` had been 6.11.0 for eight hours; a restart
    for an unrelated reason shipped it and it was OOM-killed (RT#1559).
-2. Pull ``<image>:gated-<commit>`` and ``<image>:main``. Images are built
-   once per pull request (constitution container-release, RT#1550), so the
-   revision label names the pull request's head, not the merge commit the
-   ticket carries. ``gated-<commit>`` is the digest whose gates passed for
-   that commit, and ``:main`` equal to it says main promoted it: a gated tag
-   alone also exists for a pull request head that never merged. When ``:main``
-   has moved on, ``:latest`` equal to it says a release promoted it (pulled
-   only then, and ``:latest`` put straight back). Both refs are untagged
-   locally once the candidate tag is on. A repository that
-   publishes no gated tags falls back to pulling ``:latest`` and comparing
-   the label, as before: there the candidate *is* the registry's ``:latest``,
-   so a release promoted it by construction.
+2. Resolve ``<image>:gated-<commit>`` to a digest in the registry, and
+   ``:main`` and ``:latest`` beside it. ``gated-<commit>`` is the digest whose
+   gates passed for that commit, and ``:main`` or ``:latest`` naming the same
+   digest says main or a release promoted it: a gated tag alone is not proof
+   that anything carried it. A repository that publishes no gated tags falls
+   back to the digest ``:latest`` names and the revision label: there the
+   candidate *is* the registry's ``:latest``, so a release promoted it by
+   construction.
 
-   Promotion is mandatory, not one witness among several. A pull request's
-   head is built, gated and labelled with its own commit whether or not it
-   ever merges, so a ticket naming that head finds ``gated-<head>`` with a
-   label that matches. The label says which code; only ``:main`` or
-   ``:latest`` holding the digest says main or a release carried it.
-   ``classify_revision`` therefore matches only a promoted candidate.
-3. Tag what arrived as ``candidate-<revision>``.
-4. Put ``:latest`` straight back on the outgoing image (it moved only if the
-   fallback pulled it).
+   Promotion is mandatory, not one witness among several. The label says
+   which code; only ``:main`` or ``:latest`` holding the digest says main or a
+   release carried it. ``classify_revision`` therefore matches only a
+   promoted candidate.
+3. Verify the fleet's cosign signature on a promoted digest, signed for this
+   service's ``repo`` (:mod:`deployer.signature`). A tag is a pointer anyone
+   who can push may move; an unsigned digest, one signed by another key or
+   for another repository is refused. sdlc's promote signs before it moves
+   ``:main`` or ``:latest``, so a promoted digest that does not verify is
+   never "not yet".
+4. Pull ``<image>@<digest>`` -- the verified bytes, whatever the tag names by
+   the time the pull runs -- and, for a gated candidate, refuse it unless its
+   revision label is the ticket's commit (promote signs nothing else). Tag it
+   ``candidate-<revision>``; its digest is what the ticket is told.
 
-After step 4 the local ``:latest`` is where it started, so a ticket that is
+Nothing is pulled by tag, so the local ``:latest`` never moves while staging.
+So the local ``:latest`` is where it started, so a ticket that is
 refused, waiting, or abandoned half-way cannot turn an unrelated
 ``Restart=always`` crash into a deploy. The candidate is reachable only by a
 tag nothing else uses, and deploying is the single later act of moving
@@ -56,13 +58,15 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Final, Protocol
 
-from .podman import ImageRef, PodmanError
+from .podman import REVISION_LABEL, ImageRef, PodmanError
 from .registry import Service
+from .signature import SignatureError
 from .systemd import SERVICE_IFACE
 
 __all__ = [
     "ImageOps",
     "Proof",
+    "Signatures",
     "Staged",
     "StageError",
     "UnitOps",
@@ -87,6 +91,13 @@ class ImageOps(Protocol):
     async def pull(self, reference: str) -> str: ...
     async def tag(self, name: str, reference: str) -> None: ...
     async def untag(self, name: str, reference: str) -> None: ...
+
+
+class Signatures(Protocol):
+    """Registry reads and signature checks: :class:`deployer.signature.SignatureVerifier`."""
+
+    async def resolve(self, image: str, tag: str) -> str | None: ...
+    async def verify(self, image: str, digest: str, repo: str) -> None: ...
 
 
 class UnitOps(Protocol):
@@ -138,8 +149,8 @@ class Proof(Enum):
     #: ``:main`` or the registry's ``:latest`` holds the candidate, so its
     #: revision label must still name the ticket's commit.
     PROMOTED = "promoted"
-    #: ``gated-<ticket commit>`` and promoted: the commit by construction,
-    #: whatever the label (the pull request head) says.
+    #: ``gated-<ticket commit>``, promoted, fleet-signed and labelled with
+    #: that commit: :func:`stage` refuses one whose label says otherwise.
     GATED = "gated"
 
 
@@ -297,74 +308,39 @@ def classify_revision(
     return Verdict.UNPROMOTED if label_match else Verdict.STALE
 
 
-async def _restore_latest(podman: ImageOps, outgoing_id: str, latest: str) -> None:
-    """Put ``:latest`` back on the outgoing image, swallowing nothing silently.
+async def _resolve(signatures: Signatures, image: str, tag: str) -> str | None:
+    """The digest ``image:tag`` names in the registry now, or None if no such tag."""
+    try:
+        return await signatures.resolve(image, tag)
+    except SignatureError as exc:
+        raise StageError(str(exc)) from None
 
-    Called from a ``finally``, so it must not mask the exception that is already
-    on its way out. A failure here is re-raised only when there is no other
-    exception in flight; otherwise the original one is the more useful of the
-    two and this one is attached to it.
+
+async def _verify(signatures: Signatures, service: Service, tag: str, digest: str) -> None:
+    """Refuse ``digest`` unless it is the fleet's signed image of ``service.repo``.
+
+    The tag is only a pointer, and anyone who can push can point it anywhere;
+    the signature is what says sdlc's promote published these bytes.
     """
     try:
-        await podman.tag(outgoing_id, latest)
-    except PodmanError as exc:
-        raise StageError(
-            f"could not put {latest} back on the outgoing image {outgoing_id}: {exc}. "
-            "The local tag may point at an unverified image; check before restarting anything."
-        ) from exc
+        await signatures.verify(service.image, digest, service.repo)
+    except SignatureError as exc:
+        raise StageError(f"refused {service.image}:{tag}: {exc}") from None
 
 
-#: How a registry says a tag does not exist, as podman relays it. Any other
-#: pull failure (auth, network, a full disk) stops staging rather than being
-#: read as "no gated tag", which would quietly fall back to the label path.
-_ABSENT_RE: Final = re.compile(r"manifest unknown|not found|name unknown", re.IGNORECASE)
-
-
-async def _pull_or_none(podman: ImageOps, reference: str) -> str | None:
-    """The image ``reference`` names in the registry, or None if it cannot be had.
-
-    For ``gated-<commit>``, None covers a repository that publishes no gated
-    tags and a commit not yet gated; the caller then falls back to ``:latest``
-    and the revision label, which says *waiting* until the build deadline.
-    """
+async def _pull_digest(podman: ImageOps, image: str, digest: str) -> str:
+    """Pull ``image@digest`` -- the verified bytes, whatever the tag names by now."""
+    reference = f"{image}@{digest}"
     try:
         return await podman.pull(reference)
     except PodmanError as exc:
-        if _ABSENT_RE.search(str(exc)):
-            return None
         raise StageError(f"could not pull {reference}: {exc}") from exc
 
 
-async def _untag(podman: ImageOps, image_id: str, reference: str) -> None:
-    """Drop a ref staging pulled only to compare, so it pins nothing."""
-    try:
-        await podman.untag(image_id, reference)
-    except PodmanError as exc:
-        raise StageError(f"could not untag {reference} from {image_id}: {exc}") from exc
-
-
-async def _latest_is(podman: ImageOps, latest: str, gated_id: str, outgoing_id: str) -> bool:
-    """Whether the registry's ``:latest`` is the gated image -- a RELEASE promoted it.
-
-    The second promotion witness beside ``:main``. Main moves on every merge, so
-    a commit that was released and then had another merge land on top no longer
-    matches ``:main``; its release still put that gated digest on ``:latest``,
-    which is just as much "only tested bytes that main carried" (a ``v*`` tag
-    off the default branch is refused upstream). ``release-follow`` files for
-    the ``:latest`` revision, so this is the path its tickets take.
-
-    Asked only when ``:main`` did not already answer, because pulling
-    ``:latest`` moves the local tag: it is put straight back on the outgoing
-    image on every path out, exactly as the fallback below does.
-    """
-    try:
-        return await _pull_or_none(podman, latest) == gated_id
-    finally:
-        await _restore_latest(podman, outgoing_id, latest)
-
-
-async def stage(podman: ImageOps, systemd: UnitOps, service: Service, wanted: str) -> Staged:
-    """Tag the outgoing image, pull, tag the candidate, and restore ``:latest``.
+async def stage(
+    podman: ImageOps, systemd: UnitOps, signatures: Signatures, service: Service, wanted: str
+) -> Staged:
+    """Tag the outgoing image, verify and pull the candidate by digest, and tag it.
 
     Leaves the host exactly as it found it apart from two new local tags, so
     the caller is free to refuse the ticket afterwards without having changed
@@ -390,38 +366,39 @@ async def stage(podman: ImageOps, systemd: UnitOps, service: Service, wanted: st
     rollback_tag = f"localhost/{basename}:rollback-{tag_suffix(outgoing_revision, outgoing_id)}"
     await podman.tag(outgoing_id, rollback_tag)
 
-    gated_ref = f"{service.image}:gated-{wanted.lower()}"
-    gated_id = await _pull_or_none(podman, gated_ref)
-    gated = promoted = False
-    if gated_id is not None:
-        # Pulled by tags of their own: the local :latest has not moved.
-        main_ref = f"{service.image}:main"
-        main_id: str | None = None
-        try:
-            main_id = await _pull_or_none(podman, main_ref)
-            gated = promoted = main_id == gated_id or await _latest_is(podman, latest, gated_id, outgoing_id)
-            candidate = await podman.inspect_image(gated_id)
-            candidate_tag = f"localhost/{basename}:candidate-{tag_suffix(candidate.revision, gated_id)}"
-            await podman.tag(gated_id, candidate_tag)
-        finally:
-            await _untag(podman, gated_id, gated_ref)
-            if main_id is not None:
-                await _untag(podman, main_id, main_ref)
-        candidate_id = gated_id
+    gated_tag = f"gated-{wanted.lower()}"
+    digest = await _resolve(signatures, service.image, gated_tag)
+    if digest is not None:
+        # Promotion is read from the registry as digests, so nothing but the
+        # candidate is pulled and the local :latest never moves.
+        gated = promoted = await _resolve(signatures, service.image, "main") == digest or (
+            await _resolve(signatures, service.image, "latest") == digest
+        )
+        if promoted:
+            # promote signs before it moves :main or :latest, so a promoted
+            # digest is signed; an unpromoted one is never deployable anyway
+            # and is pulled only so its label can say waiting or unpromoted.
+            await _verify(signatures, service, gated_tag, digest)
     else:
-        # The pull moves the local :latest the moment it lands, so from here on
-        # restoring it has to happen on every path out -- including a failure
-        # between the pull and the candidate tag. Leaving :latest on an
-        # unverified image is the exact hazard this sequence exists to prevent.
-        try:
-            candidate_id = await podman.pull(latest)
-            candidate = await podman.inspect_image(candidate_id)
-            candidate_tag = f"localhost/{basename}:candidate-{tag_suffix(candidate.revision, candidate_id)}"
-            await podman.tag(candidate_id, candidate_tag)
-        finally:
-            await _restore_latest(podman, outgoing_id, latest)
+        digest = await _resolve(signatures, service.image, "latest")
+        if digest is None:
+            raise StageError(f"the registry has neither {service.image}:{gated_tag} nor {latest}")
+        await _verify(signatures, service, "latest", digest)
         # The registry's :latest is a release: promoted by construction.
-        promoted = True
+        gated, promoted = False, True
+
+    candidate_id = await _pull_digest(podman, service.image, digest)
+    candidate = await podman.inspect_image(candidate_id)
+    revision = (candidate.revision or "").lower()
+    if gated and revision != wanted.lower():
+        # A signed gated-<commit> is labelled <commit> by sdlc's promote, which
+        # refuses to sign anything else; a mismatch is a re-tag, not a build.
+        raise StageError(
+            f"{service.image}@{digest} is tagged {gated_tag} but labelled "
+            f"{REVISION_LABEL}={candidate.revision!r}: refused"
+        )
+    candidate_tag = f"localhost/{basename}:candidate-{tag_suffix(candidate.revision, candidate_id)}"
+    await podman.tag(candidate_id, candidate_tag)
 
     return Staged(
         outgoing_image_id=outgoing_id,
@@ -430,7 +407,7 @@ async def stage(podman: ImageOps, systemd: UnitOps, service: Service, wanted: st
         candidate_image_id=candidate_id,
         candidate_revision=candidate.revision,
         candidate_version=candidate.version,
-        candidate_digest=candidate.digest,
+        candidate_digest=digest,
         candidate_tag=candidate_tag,
         latest_tag=latest,
         candidate_gated=gated,

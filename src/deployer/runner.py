@@ -53,7 +53,7 @@ from .predeploy import PreDeployError, check_timeout, pre_deploy, rotate_dumps
 from .registry import Registry, RegistryError, Service
 from .rollback import Restored, RollbackError, roll_back, rotate_rollback_tags
 from .rt import RtError, Ticket, TicketSaid
-from .stage import StageError, Staged, Verdict, classify_revision, stage, unit_shape_ok
+from .stage import Signatures, StageError, Staged, Verdict, classify_revision, stage, unit_shape_ok
 from .statefile import safe_component, write_whole
 from .systemd import RESTART_TIMEOUT_SECONDS, SystemdError, UnitState
 from .ticket import Request, TicketError, creator_may_request, parse_ticket
@@ -304,6 +304,8 @@ class Clients:
     podman: ImageHost
     systemd: UnitHost
     nagios: Downtime
+    #: Resolves tags to digests and verifies the fleet signature on them.
+    signatures: Signatures
     probes: httpx.AsyncClient | None = None
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
 
@@ -449,7 +451,9 @@ class Runner:
 
         try:
             # stage() checks the unit's shape itself, as its own precondition.
-            staged = await stage(self.clients.podman, self.clients.systemd, service, request.commit)
+            staged = await stage(
+                self.clients.podman, self.clients.systemd, self.clients.signatures, service, request.commit
+            )
         except (StageError, PodmanError, SystemdError) as exc:
             why = f"could not stage {service.name}: {exc}"
             return await self._refuse(ticket, why)
@@ -614,7 +618,7 @@ class Runner:
             f"Deployed. {service.unit} is running {request.short_commit} "
             f"(built from {built[:12]}, "
             f"version {staged.candidate_version or 'unlabelled'}, "
-            f"digest {staged.candidate_digest or 'none reported'}, "
+            f"fleet-signed digest {staged.candidate_digest or 'none reported'}, "
             f"image {staged.candidate_image_id[:19]}), verified for {service.settle}s: the unit is "
             f"active, the container is running that exact image, and {_proof_phrase(service)}.\n"
             f"Rollback image kept as {staged.rollback_tag}."

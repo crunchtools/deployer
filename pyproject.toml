@@ -19,7 +19,10 @@ classifiers = [
 # is what keeps this process to the verbs it declares.
 # tzdata is here because the base image carries no /usr/share/zoneinfo and RT
 # renders its dates in a named zone; without it ZoneInfo raises at startup.
+# cryptography verifies the fleet's cosign signature on what is deployed
+# (src/deployer/signature.py): the image carries no cosign binary.
 dependencies = [
+    "cryptography>=46",
     "httpx>=0.28",
     "dbus-fast>=2.21",
     "tzdata>=2024.2",

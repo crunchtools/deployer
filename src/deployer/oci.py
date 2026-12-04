@@ -19,6 +19,7 @@ read the labels of whatever architecture the build happened to list first.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -85,6 +86,14 @@ def parse_created(value: object) -> float | None:
     return parsed.timestamp() if parsed.tzinfo is not None else None
 
 
+def _base(image: str) -> tuple[str, str]:
+    """The ``/v2/<repo>`` URL of ``registry/repository`` and the repository path."""
+    host, sep, repo = image.partition("/")
+    if not sep or "." not in host or not repo or ":" in repo or "@" in repo:
+        raise OciError(f"{image!r} is not a registry/repository reference without a tag")
+    return f"https://{host}/v2/{repo}", repo
+
+
 class RegistryReader:
     """Anonymous, read-only access to manifests and config blobs."""
 
@@ -113,10 +122,7 @@ class RegistryReader:
 
     async def image(self, image: str, tag: str = "latest") -> RemoteImage:
         """What ``image:tag`` is in its registry right now."""
-        host, sep, repo = image.partition("/")
-        if not sep or "." not in host or not repo or ":" in repo or "@" in repo:
-            raise OciError(f"{image!r} is not a registry/repository reference without a tag")
-        base = f"https://{host}/v2/{repo}"
+        base, repo = _base(image)
         manifest = await self._manifest(base, repo, tag)
         config = manifest.get("config")
         config_digest = config.get("digest") if isinstance(config, dict) else None
@@ -154,18 +160,55 @@ class RegistryReader:
                 return await self._json(f"{base}/manifests/{digest}", repo, accept=_ACCEPT)
         raise OciError(f"{repo}:{reference}: the index has no {'/'.join(self._platform)} manifest")
 
-    async def _json(self, url: str, repo: str, accept: str | None = None) -> dict[str, Any]:
+    async def manifest_bytes(self, image: str, reference: str) -> tuple[str, bytes] | None:
+        """The digest and exact bytes of the manifest ``reference`` names, or None if absent.
+
+        The digest is computed here from the bytes, never taken from the
+        registry's ``Docker-Content-Digest`` header: a digest is only worth
+        pinning if it is the hash of what was read. An index is returned as the
+        index, not resolved to a platform, because the index's digest is what
+        was pushed and signed. A ``reference`` that is itself a digest must
+        match what came back.
+        """
+        base, repo = _base(image)
+        content = await self._raw(f"{base}/manifests/{reference}", repo, accept=_ACCEPT, absent_ok=True)
+        if content is None:
+            return None
+        digest = "sha256:" + hashlib.sha256(content).hexdigest()
+        if reference.startswith("sha256:") and reference != digest:
+            raise OciError(f"{image}@{reference}: the registry served a manifest whose digest is {digest}")
+        return digest, content
+
+    async def blob(self, image: str, digest: str) -> bytes:
+        """The blob ``digest`` names, checked against that digest."""
+        if not _DIGEST_RE.match(digest):
+            raise OciError(f"{image}: {digest!r} is not a sha256 digest")
+        base, repo = _base(image)
+        content = await self._raw(f"{base}/blobs/{digest}", repo)
+        if content is None or "sha256:" + hashlib.sha256(content).hexdigest() != digest:
+            raise OciError(f"{image}: the blob served for {digest} does not hash to it")
+        return content
+
+    async def _raw(
+        self, url: str, repo: str, accept: str | None = None, *, absent_ok: bool = False
+    ) -> bytes | None:
         headers = {"Accept": accept} if accept else {}
         response = await self._get(url, headers, repo)
         if response.status_code == httpx.codes.UNAUTHORIZED:
             token = await self._token(response.headers.get("www-authenticate", ""), repo, httpx.URL(url).host)
             response = await self._get(url, {**headers, "Authorization": f"Bearer {token}"}, repo)
+        if absent_ok and response.status_code == httpx.codes.NOT_FOUND:
+            return None
         if response.status_code != httpx.codes.OK:
             raise OciError(f"{url} answered HTTP {response.status_code}")
         if len(response.content) > MAX_DOCUMENT_BYTES:
             raise OciError(f"{url} is larger than {MAX_DOCUMENT_BYTES} bytes")
+        return response.content
+
+    async def _json(self, url: str, repo: str, accept: str | None = None) -> dict[str, Any]:
+        content = await self._raw(url, repo, accept)
         try:
-            parsed = json.loads(response.content)
+            parsed = json.loads(content or b"")
         except ValueError as exc:
             raise OciError(f"{url} is not JSON: {exc}") from None
         if not isinstance(parsed, dict):

@@ -8,13 +8,24 @@ ticket from turning an unrelated crash-restart into a deploy.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import pytest
 
 from deployer.podman import REVISION_LABEL, ImageRef, PodmanError
 from deployer.registry import Probe, Service
-from deployer.stage import Proof, StageError, Verdict, classify_revision, stage, tag_suffix, unit_shape_ok
+from deployer.signature import SignatureError
+from deployer.stage import (
+    Proof,
+    StageError,
+    Staged,
+    Verdict,
+    classify_revision,
+    stage,
+    tag_suffix,
+    unit_shape_ok,
+)
 
 OLD = "sha256:0000old"
 NEW = "sha256:1111new"
@@ -51,27 +62,72 @@ class FakeSystemd:
         return self._start if name == "ExecStart" else self._pre
 
 
+DIGEST_OLD = "sha256:" + "0" * 64
+DIGEST_NEW = "sha256:" + "1" * 64
+DIGEST_OTHER = "sha256:" + "2" * 64
+PR_HEAD = "9999888877776666555544443333222211110000"
+GATED_TAG = f"gated-{NEW_REV}"
+
+
+class FakeSignatures:
+    """The registry's tags and the fleet's signatures, as the stager sees them."""
+
+    def __init__(
+        self,
+        tags: dict[str, str] | None = None,
+        signed: set[str] | None = None,
+        reasons: dict[str, str] | None = None,
+    ) -> None:
+        #: tag -> digest. A tag missing here is absent from the registry.
+        self.tags = {"latest": DIGEST_NEW} if tags is None else tags
+        #: Digests that verify. Anything else raises SignatureError.
+        self.signed = {DIGEST_NEW} if signed is None else signed
+        #: digest -> the reason verify gives, when it is not the plain "unsigned".
+        self.reasons = reasons or {}
+        self.resolves: list[str] = []
+        self.verified: list[tuple[str, str, str]] = []
+        #: Called after every resolve with the tag just resolved, to move the
+        #: registry under the stager's feet.
+        self.after_resolve: Callable[[str], None] | None = None
+
+    async def resolve(self, image: str, tag: str) -> str | None:
+        del image
+        self.resolves.append(tag)
+        digest = self.tags.get(tag)
+        if self.after_resolve is not None:
+            self.after_resolve(tag)
+        return digest
+
+    async def verify(self, image: str, digest: str, repo: str) -> None:
+        self.verified.append((image, digest, repo))
+        if digest not in self.signed:
+            raise SignatureError(self.reasons.get(digest, f"{image}@{digest} has no signature"))
+
+
+def promoted_gated(**over: Any) -> FakeSignatures:
+    """``gated-<commit>`` and ``:main`` both name the (signed) candidate digest."""
+    return FakeSignatures({GATED_TAG: DIGEST_NEW, "main": DIGEST_NEW, **over})
+
+
 class FakePodman:
-    """Records every tag call, which is how the ordering is asserted."""
+    """Records every pull and tag, which is how the ordering is asserted."""
 
     def __init__(
         self,
         running_image: str = OLD,
-        pulled: str = NEW,
+        images: dict[str, str] | None = None,
         labels: dict[str, str] | None = None,
-        registry: dict[str, str] | None = None,
     ):
         self.tags: list[tuple[str, str]] = []
         self.untags: list[tuple[str, str]] = []
         self.pulls: list[str] = []
-        #: Refs other than :latest the registry holds (gated-<sha>, main). A
-        #: ref missing here fails to pull, as an absent tag does.
-        self._registry = registry or {}
+        #: digest -> the image id pulling it yields. A digest missing here
+        #: fails to pull, as an absent manifest does.
+        self._images = {DIGEST_NEW: NEW} if images is None else images
         #: What podman says the container was created from. The gate reads this
         #: rather than guessing which word of `podman run` is the image.
         self.reference = f"{IMAGE}:latest"
         self._running = running_image
-        self._pulled = pulled
         # `labels or {...}` would treat an explicitly empty dict as "not given",
         # which is the case the no-revision test is trying to set up.
         self._labels = {OLD: OLD_REV, NEW: NEW_REV} if labels is None else labels
@@ -88,17 +144,28 @@ class FakePodman:
 
     async def pull(self, reference: str) -> str:
         self.pulls.append(reference)
-        if reference.endswith(":latest"):
-            return self._pulled
-        if reference not in self._registry:
+        _, _, digest = reference.partition("@")
+        if digest not in self._images:
             raise PodmanError(f"{reference}: manifest unknown")
-        return self._registry[reference]
+        return self._images[digest]
 
     async def tag(self, name: str, reference: str) -> None:
         self.tags.append((name, reference))
 
     async def untag(self, name: str, reference: str) -> None:
         self.untags.append((name, reference))
+
+    def candidate_tags(self) -> list[tuple[str, str]]:
+        return [(name, ref) for name, ref in self.tags if ":candidate-" in ref]
+
+
+UNIT_LATEST = f"run -d {IMAGE}:latest"
+
+
+async def run_stage(
+    podman: FakePodman, signatures: FakeSignatures | None = None, wanted: str = NEW_REV
+) -> Staged:
+    return await stage(podman, FakeSystemd(UNIT_LATEST), signatures or FakeSignatures(), service(), wanted)
 
 
 def container(reference: str = f"{IMAGE}:latest") -> dict[str, Any]:
@@ -171,60 +238,42 @@ async def test_an_unreadable_exec_start_is_refused_not_assumed_fine() -> None:
         await unit_shape_ok(FakeSystemd(None), service(), container())
 
 
-async def test_staging_leaves_latest_where_it_started() -> None:
+async def test_staging_never_touches_the_local_latest() -> None:
     podman = FakePodman()
-    systemd = FakeSystemd(f"run -d {IMAGE}:latest")
-    staged = await stage(podman, systemd, service(), NEW_REV)
+    staged = await run_stage(podman)
 
-    # The rollback tag comes off the RUNNING container's image, and the last
-    # tag written puts :latest back on it.
     assert podman.tags[0] == (OLD, f"localhost/acquacotta:rollback-{OLD_REV[:12]}")
     assert podman.tags[1] == (NEW, f"localhost/acquacotta:candidate-{NEW_REV[:12]}")
-    assert podman.tags[-1] == (OLD, f"{IMAGE}:latest")
+    assert [ref for _, ref in podman.tags if ":latest" in ref] == []
+    assert all(ref != f"{IMAGE}:latest" for _, ref in podman.tags)
+    assert not podman.untags
     assert staged.candidate_revision == NEW_REV
     assert staged.outgoing_revision == OLD_REV
 
 
-async def test_latest_is_restored_even_when_the_pull_changed_nothing() -> None:
-    # Unconditionally, not as an optimisation: the invariant is "when staging
-    # returns, :latest is where it was", and making it conditional is how an
-    # invariant stops being one.
-    podman = FakePodman(running_image=OLD, pulled=OLD)
-    staged = await stage(podman, FakeSystemd(f"run -d {IMAGE}:latest"), service(), OLD_REV)
-    assert podman.tags[-1] == (OLD, f"{IMAGE}:latest")
+async def test_a_candidate_that_is_the_running_image_is_staged_unchanged() -> None:
+    podman = FakePodman(running_image=OLD, images={DIGEST_NEW: OLD})
+    staged = await run_stage(podman, wanted=OLD_REV)
     assert staged.candidate_image_id == OLD
+    assert all(ref != f"{IMAGE}:latest" for _, ref in podman.tags)
 
 
-async def test_latest_is_restored_when_candidate_tagging_fails() -> None:
-    # The hazard the finally exists for: the pull has already moved the local
-    # tag, so a failure after it must not leave :latest on an unverified image.
-    class FailsAfterPull(FakePodman):
+async def test_a_candidate_tagging_failure_propagates_and_leaves_latest_alone() -> None:
+    class FailsToTag(FakePodman):
         async def tag(self, name: str, reference: str) -> None:
             if "candidate-" in reference:
                 raise PodmanError("no space left on device")
             await super().tag(name, reference)
 
-    podman = FailsAfterPull()
+    podman = FailsToTag()
     with pytest.raises(PodmanError, match="no space left"):
-        await stage(podman, FakeSystemd(f"run -d {IMAGE}:latest"), service(), NEW_REV)
-    assert podman.tags[-1] == (OLD, f"{IMAGE}:latest")
-
-
-async def test_a_failure_to_restore_latest_says_so_loudly() -> None:
-    class CannotRestore(FakePodman):
-        async def tag(self, name: str, reference: str) -> None:
-            if reference == f"{IMAGE}:latest":
-                raise PodmanError("read-only image store")
-            await super().tag(name, reference)
-
-    with pytest.raises(StageError, match="may point at an unverified image"):
-        await stage(CannotRestore(), FakeSystemd(f"run -d {IMAGE}:latest"), service(), NEW_REV)
+        await run_stage(podman)
+    assert all(ref != f"{IMAGE}:latest" for _, ref in podman.tags)
 
 
 async def test_a_container_with_no_image_id_is_refused() -> None:
-    podman = FakePodman(running_image="")
     with pytest.raises(StageError, match="no image id"):
-        await stage(podman, FakeSystemd(f"run -d {IMAGE}:latest"), service(), NEW_REV)
+        await run_stage(FakePodman(running_image=""))
 
 
 async def test_an_uninspectable_container_is_refused_with_the_reason() -> None:
@@ -234,14 +283,13 @@ async def test_an_uninspectable_container_is_refused_with_the_reason() -> None:
             raise PodmanError("no such container")
 
     with pytest.raises(StageError, match="no such container"):
-        await stage(Broken(), FakeSystemd(f"run -d {IMAGE}:latest"), service(), NEW_REV)
+        await run_stage(Broken())
 
 
 async def test_an_image_with_no_revision_label_still_gets_a_rollback_tag() -> None:
     # Falls back to the image id: a rollback tag that cannot be formed would
     # mean deploying with no way back.
-    podman = FakePodman(labels={})
-    staged = await stage(podman, FakeSystemd(f"run -d {IMAGE}:latest"), service(), NEW_REV)
+    staged = await run_stage(FakePodman(labels={}))
     # The id's "sha256:" prefix is dropped: a tag cannot contain a colon, and a
     # rollback tag that failed to exist would leave no route back.
     assert staged.rollback_tag == "localhost/acquacotta:rollback-0000old"
@@ -291,177 +339,213 @@ def test_a_tag_suffix_never_contains_a_colon(revision: str | None, image_id: str
     assert ":" not in suffix
 
 
-# Build once per PR (constitution container-release, RT#1550): the label names
-# the PR head; gated-<merge sha> equal to :main says main promoted that commit.
-PR_HEAD = "9999888877776666555544443333222211110000"
-GATED = f"{IMAGE}:gated-{NEW_REV}"
-MAIN = f"{IMAGE}:main"
+# Build once per PR (constitution container-release, RT#1550): gated-<merge
+# sha> equal to :main or :latest says main or a release promoted that commit,
+# and promote signs it, so a promoted candidate must verify.
+PR_HEAD_GATED = f"gated-{PR_HEAD}"
+HEAD_LABELS = {OLD: OLD_REV, NEW: PR_HEAD}
+PULL_NEW = f"{IMAGE}@{DIGEST_NEW}"
+REPO = "crunchtools/acquacotta"
 
 
-async def test_a_gated_digest_main_promoted_is_a_match_whatever_its_label() -> None:
-    podman = FakePodman(labels={OLD: OLD_REV, NEW: PR_HEAD}, registry={GATED: NEW, MAIN: NEW})
-    staged = await stage(podman, FakeSystemd(f"run -d {IMAGE}:latest"), service(), NEW_REV)
+def no_candidate_tag(podman: FakePodman) -> None:
+    assert podman.candidate_tags() == []
+    assert all(ref != f"{IMAGE}:latest" for _, ref in podman.tags)
+    assert not podman.untags
+
+
+async def test_a_signed_gated_digest_main_promoted_is_a_match() -> None:
+    podman = FakePodman()
+    sigs = promoted_gated()
+    staged = await run_stage(podman, sigs)
     assert staged.candidate_gated and staged.candidate_image_id == NEW
     assert (
         classify_revision(staged.candidate_revision, NEW_REV, 10, service(), proof=staged.proof)
         is Verdict.MATCH
     )
-    assert f"{IMAGE}:latest" not in podman.pulls
+    assert sigs.verified == [(IMAGE, DIGEST_NEW, REPO)]
+    assert podman.pulls == [PULL_NEW]
+    assert staged.candidate_digest == DIGEST_NEW
+    assert "latest" not in sigs.resolves
+    assert [ref for _, ref in podman.tags if ":latest" in ref] == []
+    assert not podman.untags
+
+
+async def test_a_released_gated_digest_is_a_match_after_main_moved_on() -> None:
+    """release-follow's path: the ticket names the :latest revision, main is ahead."""
+    podman = FakePodman()
+    sigs = FakeSignatures({GATED_TAG: DIGEST_NEW, "main": DIGEST_OTHER, "latest": DIGEST_NEW})
+    staged = await run_stage(podman, sigs)
+    assert staged.candidate_gated and staged.candidate_promoted
+    assert sigs.resolves == [GATED_TAG, "main", "latest"]
+    assert podman.pulls == [PULL_NEW]
+
+
+@pytest.mark.parametrize(("age", "expected"), [(10, Verdict.WAITING), (BUILD_DEADLINE, Verdict.UNPROMOTED)])
+async def test_an_unpromoted_gated_image_is_not_verified_and_stages(age: int, expected: Verdict) -> None:
+    """A gated tag alone also exists for a PR head that never merged."""
+    podman = FakePodman(labels={OLD: OLD_REV, NEW: PR_HEAD})
+    sigs = FakeSignatures(
+        {PR_HEAD_GATED: DIGEST_NEW, "main": DIGEST_OTHER, "latest": DIGEST_OLD}, signed=set()
+    )
+    staged = await run_stage(podman, sigs, wanted=PR_HEAD)
+    assert sigs.verified == []  # never signed, never promoted: not a refusal, a verdict
+    assert not staged.candidate_gated and not staged.candidate_promoted
+    assert staged.candidate_revision == PR_HEAD  # the label matches the ticket ...
+    verdict = classify_revision(staged.candidate_revision, PR_HEAD, age, service(), proof=staged.proof)
+    assert verdict is expected  # ... but nothing promoted it
+    assert podman.pulls == [f"{IMAGE}@{DIGEST_NEW}"]
     assert all(ref != f"{IMAGE}:latest" for _, ref in podman.tags)
-    assert set(podman.untags) == {(NEW, GATED), (NEW, MAIN)}
 
 
 @pytest.mark.parametrize(("age", "expected"), [(10, Verdict.WAITING), (BUILD_DEADLINE, Verdict.STALE)])
-async def test_a_gated_digest_main_does_not_hold_is_not_deployed(age: int, expected: Verdict) -> None:
-    """A gated tag alone also exists for a PR head that never merged."""
-    podman = FakePodman(pulled=OLD, labels={OLD: OLD_REV, NEW: PR_HEAD}, registry={GATED: NEW, MAIN: OLD})
-    staged = await stage(podman, FakeSystemd(f"run -d {IMAGE}:latest"), service(), NEW_REV)
-    assert not staged.candidate_gated
+async def test_an_unpromoted_gated_image_with_another_label_waits_then_goes_stale(
+    age: int, expected: Verdict
+) -> None:
+    sigs = FakeSignatures({GATED_TAG: DIGEST_NEW, "main": DIGEST_OTHER}, signed=set())
+    staged = await run_stage(FakePodman(labels={OLD: OLD_REV, NEW: PR_HEAD}), sigs)
+    assert sigs.verified == []
     verdict = classify_revision(staged.candidate_revision, NEW_REV, age, service(), proof=staged.proof)
     assert verdict is expected
-    assert latest_ends_on(podman) == OLD
-    assert set(podman.untags) == {(NEW, GATED), (OLD, MAIN)}
-
-
-def latest_ends_on(podman: FakePodman) -> str | None:
-    """Where the local :latest was last tagged, or None if staging never moved it."""
-    moves = [name for name, ref in podman.tags if ref == f"{IMAGE}:latest"]
-    return moves[-1] if moves else None
-
-
-async def test_a_gated_digest_a_release_promoted_is_a_match_after_main_moved_on() -> None:
-    """release-follow's path: the ticket names the :latest revision, main is ahead."""
-    podman = FakePodman(
-        pulled=NEW, labels={OLD: OLD_REV, NEW: PR_HEAD}, registry={GATED: NEW, MAIN: "sha256:2222main"}
-    )
-    staged = await stage(podman, FakeSystemd(f"run -d {IMAGE}:latest"), service(), NEW_REV)
-    assert staged.candidate_gated and staged.candidate_image_id == NEW
-    assert podman.pulls == [GATED, MAIN, f"{IMAGE}:latest"]
-    # :latest moved with the pull and was put straight back.
-    assert latest_ends_on(podman) == OLD
-
-
-async def test_latest_is_not_asked_when_main_already_promoted() -> None:
-    podman = FakePodman(labels={OLD: OLD_REV, NEW: PR_HEAD}, registry={GATED: NEW, MAIN: NEW})
-    await stage(podman, FakeSystemd(f"run -d {IMAGE}:latest"), service(), NEW_REV)
-    assert f"{IMAGE}:latest" not in podman.pulls
-    assert latest_ends_on(podman) is None
 
 
 async def test_an_absent_latest_is_not_a_promotion() -> None:
-    class NoLatest(FakePodman):
-        async def pull(self, reference: str) -> str:
-            if reference.endswith(":latest"):
-                self.pulls.append(reference)
-                raise PodmanError(f"{reference}: manifest unknown")
-            return await super().pull(reference)
-
-    podman = NoLatest(labels={OLD: OLD_REV, NEW: PR_HEAD}, registry={GATED: NEW, MAIN: OLD})
-    staged = await stage(podman, FakeSystemd(f"run -d {IMAGE}:latest"), service(), NEW_REV)
+    sigs = FakeSignatures({GATED_TAG: DIGEST_NEW, "main": DIGEST_OTHER}, signed=set())
+    staged = await run_stage(FakePodman(), sigs)
     assert not staged.candidate_gated
-    assert latest_ends_on(podman) == OLD
+    assert sigs.verified == []
 
 
-async def test_a_latest_pull_that_fails_stops_staging_and_restores_everything() -> None:
-    class LatestUnauthorized(FakePodman):
-        async def pull(self, reference: str) -> str:
-            if reference.endswith(":latest"):
-                raise PodmanError("unauthorized: access to the requested resource is not authorized")
-            return await super().pull(reference)
-
-    podman = LatestUnauthorized(labels={OLD: OLD_REV, NEW: PR_HEAD}, registry={GATED: NEW, MAIN: OLD})
-    with pytest.raises(StageError, match="could not pull .*:latest"):
-        await stage(podman, FakeSystemd(f"run -d {IMAGE}:latest"), service(), NEW_REV)
-    assert latest_ends_on(podman) == OLD
-    assert set(podman.untags) == {(NEW, GATED), (OLD, MAIN)}
+async def test_a_merged_head_main_holds_is_a_match() -> None:
+    sigs = FakeSignatures({PR_HEAD_GATED: DIGEST_NEW, "main": DIGEST_NEW})
+    staged = await run_stage(FakePodman(labels=HEAD_LABELS), sigs, wanted=PR_HEAD)
+    assert staged.candidate_promoted
+    verdict = classify_revision(staged.candidate_revision, PR_HEAD, 10, service(), proof=staged.proof)
+    assert verdict is Verdict.MATCH
 
 
 async def test_without_a_gated_tag_staging_takes_the_latest_path() -> None:
     podman = FakePodman()
-    staged = await stage(podman, FakeSystemd(f"run -d {IMAGE}:latest"), service(), NEW_REV)
+    sigs = FakeSignatures()
+    staged = await run_stage(podman, sigs)
     assert not staged.candidate_gated
     # The candidate IS the registry's :latest: a release promoted it.
     assert staged.candidate_promoted
-    assert podman.pulls == [GATED, f"{IMAGE}:latest"]
-    assert podman.tags[-1] == (OLD, f"{IMAGE}:latest")
+    assert sigs.resolves == [GATED_TAG, "latest"]
+    assert sigs.verified == [(IMAGE, DIGEST_NEW, REPO)]
+    assert podman.pulls == [PULL_NEW]
+    assert staged.candidate_digest == DIGEST_NEW
+    assert all(ref != f"{IMAGE}:latest" for _, ref in podman.tags)
     assert not podman.untags
 
 
-async def test_the_pulled_refs_are_untagged_when_tagging_the_candidate_fails() -> None:
-    class FailsToTag(FakePodman):
-        async def tag(self, name: str, reference: str) -> None:
-            if "candidate-" in reference:
-                raise PodmanError("no space left on device")
-            await super().tag(name, reference)
-
-    podman = FailsToTag(labels={OLD: OLD_REV, NEW: PR_HEAD}, registry={GATED: NEW, MAIN: NEW})
-    with pytest.raises(PodmanError, match="no space left"):
-        await stage(podman, FakeSystemd(f"run -d {IMAGE}:latest"), service(), NEW_REV)
-    assert set(podman.untags) == {(NEW, GATED), (NEW, MAIN)}
-    assert all(ref != f"{IMAGE}:latest" for _, ref in podman.tags)
+async def test_neither_a_gated_tag_nor_latest_is_refused() -> None:
+    podman = FakePodman()
+    with pytest.raises(StageError, match="neither"):
+        await run_stage(podman, FakeSignatures({}))
+    assert podman.pulls == []
+    no_candidate_tag(podman)
 
 
-async def test_a_missing_main_still_untags_the_gated_ref_and_is_not_a_match() -> None:
-    podman = FakePodman(pulled=OLD, labels={OLD: OLD_REV, NEW: PR_HEAD}, registry={GATED: NEW})
-    staged = await stage(podman, FakeSystemd(f"run -d {IMAGE}:latest"), service(), NEW_REV)
-    assert not staged.candidate_gated
-    assert podman.untags == [(NEW, GATED)]
-
-
-async def test_a_pull_failure_that_is_not_an_absent_tag_stops_staging() -> None:
-    """Auth or network trouble must not read as "no gated tag" and fall back."""
+async def test_a_pull_failure_stops_staging() -> None:
+    """Auth or network trouble must not read as success or fall back."""
 
     class Unauthorized(FakePodman):
         async def pull(self, reference: str) -> str:
-            if ":gated-" in reference:
-                raise PodmanError("unauthorized: access to the requested resource is not authorized")
-            return await super().pull(reference)
+            self.pulls.append(reference)
+            raise PodmanError("unauthorized: access to the requested resource is not authorized")
 
     podman = Unauthorized()
     with pytest.raises(StageError, match="could not pull .*unauthorized"):
-        await stage(podman, FakeSystemd(f"run -d {IMAGE}:latest"), service(), NEW_REV)
-    assert f"{IMAGE}:latest" not in podman.pulls
+        await run_stage(podman)
+    no_candidate_tag(podman)
 
 
-# A ticket naming a pull request's HEAD commit: gated-<head> exists and its
-# label matches whether or not the pull request ever merged, so only :main or
-# :latest holding that digest may make it deployable.
-HEAD_GATED = f"{IMAGE}:gated-{PR_HEAD}"
-HEAD_LABELS = {OLD: OLD_REV, NEW: PR_HEAD}
+async def test_a_registry_read_failure_is_a_refusal_not_a_crash() -> None:
+    class Down(FakeSignatures):
+        async def resolve(self, image: str, tag: str) -> str | None:
+            raise SignatureError("registry unreachable")
+
+    podman = FakePodman()
+    with pytest.raises(StageError, match="registry unreachable"):
+        await run_stage(podman, Down())
+    assert podman.pulls == []
 
 
-def head_verdict(staged: Any, age: int = 10) -> Verdict:
-    return classify_revision(
-        staged.candidate_revision,
-        PR_HEAD,
-        age,
-        service(),
-        proof=staged.proof,
+# ------------------------------------------------- the signature is the gate
+
+
+async def test_an_unsigned_promoted_gated_image_is_refused() -> None:
+    podman = FakePodman()
+    with pytest.raises(StageError, match="no signature"):
+        await run_stage(podman, FakeSignatures({GATED_TAG: DIGEST_NEW, "main": DIGEST_NEW}, signed=set()))
+    assert podman.pulls == []
+    no_candidate_tag(podman)
+
+
+async def test_a_signature_by_the_wrong_key_is_refused() -> None:
+    reason = "signature does not verify against the fleet key"
+    sigs = FakeSignatures(
+        {GATED_TAG: DIGEST_NEW, "main": DIGEST_NEW}, signed=set(), reasons={DIGEST_NEW: reason}
     )
+    podman = FakePodman()
+    with pytest.raises(StageError, match=reason):
+        await run_stage(podman, sigs)
+    assert podman.pulls == []
+    no_candidate_tag(podman)
 
 
-@pytest.mark.parametrize(("age", "expected"), [(10, Verdict.WAITING), (BUILD_DEADLINE, Verdict.UNPROMOTED)])
-async def test_an_unmerged_pull_request_head_is_not_deployable(age: int, expected: Verdict) -> None:
-    podman = FakePodman(pulled=OLD, labels=HEAD_LABELS, registry={HEAD_GATED: NEW, MAIN: OLD})
-    staged = await stage(podman, FakeSystemd(f"run -d {IMAGE}:latest"), service(), PR_HEAD)
-    assert staged.candidate_revision == PR_HEAD  # the label matches the ticket ...
-    assert not staged.candidate_promoted  # ... but nothing promoted it
-    assert head_verdict(staged, age) is expected
-    assert latest_ends_on(podman) == OLD
-    assert set(podman.untags) == {(NEW, HEAD_GATED), (OLD, MAIN)}
+async def test_a_signature_for_another_repository_is_refused_and_the_repo_is_what_was_asked() -> None:
+    class RepoChecked(FakeSignatures):
+        async def verify(self, image: str, digest: str, repo: str) -> None:
+            await super().verify(image, digest, repo)
+            if repo != "crunchtools/someone-else":
+                raise SignatureError(f"signed for crunchtools/someone-else, not {repo}")
+
+    sigs = RepoChecked({GATED_TAG: DIGEST_NEW, "main": DIGEST_NEW})
+    podman = FakePodman()
+    with pytest.raises(StageError, match="not crunchtools/acquacotta"):
+        await run_stage(podman, sigs)
+    assert sigs.verified == [(IMAGE, DIGEST_NEW, service().repo)]
+    assert podman.pulls == []
+    no_candidate_tag(podman)
 
 
-async def test_a_merged_head_main_holds_is_a_match() -> None:
-    podman = FakePodman(labels=HEAD_LABELS, registry={HEAD_GATED: NEW, MAIN: NEW})
-    staged = await stage(podman, FakeSystemd(f"run -d {IMAGE}:latest"), service(), PR_HEAD)
-    assert staged.candidate_promoted
-    assert head_verdict(staged) is Verdict.MATCH
-    assert latest_ends_on(podman) is None
+async def test_a_signed_promoted_image_with_the_wrong_revision_label_is_refused() -> None:
+    podman = FakePodman(labels={OLD: OLD_REV, NEW: PR_HEAD})
+    with pytest.raises(StageError, match="labelled"):
+        await run_stage(podman, promoted_gated())
+    assert podman.pulls == [PULL_NEW]  # it had to be pulled to be read
+    no_candidate_tag(podman)
 
 
-async def test_a_released_head_with_merges_on_top_is_a_match() -> None:
-    podman = FakePodman(pulled=NEW, labels=HEAD_LABELS, registry={HEAD_GATED: NEW, MAIN: "sha256:2222main"})
-    staged = await stage(podman, FakeSystemd(f"run -d {IMAGE}:latest"), service(), PR_HEAD)
-    assert staged.candidate_promoted
-    assert head_verdict(staged) is Verdict.MATCH
-    assert latest_ends_on(podman) == OLD
+async def test_a_signed_promoted_image_with_no_revision_label_is_refused() -> None:
+    podman = FakePodman(labels={OLD: OLD_REV})
+    with pytest.raises(StageError, match="labelled"):
+        await run_stage(podman, promoted_gated())
+    no_candidate_tag(podman)
+
+
+async def test_a_gated_tag_moved_between_resolve_and_pull_cannot_change_what_is_pulled() -> None:
+    evil = "sha256:evil"
+    podman = FakePodman(images={DIGEST_NEW: NEW, DIGEST_OTHER: evil})
+    sigs = promoted_gated()
+
+    def retag(tag: str) -> None:
+        if tag == GATED_TAG:
+            sigs.tags[GATED_TAG] = DIGEST_OTHER
+
+    sigs.after_resolve = retag
+    staged = await run_stage(podman, sigs)
+    assert podman.pulls == [PULL_NEW]
+    assert staged.candidate_digest == DIGEST_NEW
+    assert staged.candidate_image_id == NEW
+    assert sigs.verified == [(IMAGE, DIGEST_NEW, REPO)]
+
+
+async def test_an_unsigned_latest_fallback_is_refused() -> None:
+    podman = FakePodman()
+    with pytest.raises(StageError, match="no signature"):
+        await run_stage(podman, FakeSignatures({"latest": DIGEST_NEW}, signed=set()))
+    assert podman.pulls == []
+    no_candidate_tag(podman)

@@ -39,6 +39,7 @@ from deployer.registry import PreDeploy, Probe, Registry, Service
 from deployer.rollback import ROLLBACK_TAGS_KEPT
 from deployer.rt import RtClient, RtCredentials, RtError, Ticket
 from deployer.systemd import SystemdError
+from deployer.signature import SignatureError
 from deployer.runner import (
     OUTCOMES,
     UnreadableEnvironment,
@@ -60,6 +61,9 @@ WANTED = "635cdda3c8632d1b5aed4cc22943895205ce5138"
 OTHER = "aaaa111122223333444455556666777788889999"
 OUTGOING_ID = "sha256:" + "a" * 64
 CANDIDATE_ID = "sha256:" + "b" * 64
+#: The digest the registry names the candidate by, and the one the ticket is told.
+DIGEST = "sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
+OTHER_DIGEST = "sha256:" + "c" * 64
 NOW = 1_800_000_000.0
 
 SERVICE = Service(
@@ -200,22 +204,20 @@ class FakePodman:
         #: something other than the ticket's commit to mean "CI has not built
         #: it yet".
         self.candidate_revision = WANTED
-        #: What the candidate image's OCI labels and digest carry. Both go on
-        #: the ticket, and both are optional on a real image, so a test can set
-        #: either to None to exercise the fallback wording.
+        #: What the candidate image's OCI version label carries. It goes on the
+        #: ticket and is optional on a real image, so a test can set it to None
+        #: to exercise the fallback wording.
         self.candidate_version: str | None = "2.34.0"
-        self.candidate_digest: str | None = (
-            "sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
-        )
         self.revisions = {OUTGOING_ID: OTHER}
         #: Whether the registry holds gated-<commit> for the wanted commit
         #: (a repository on constitution's container-release). Off by
         #: default, so the label path stays the one most tests exercise.
         self.gated = False
         #: What the registry's :main and :latest resolve to when gated. None is
-        #: the candidate itself (promoted); anything else is another image.
+        #: the candidate itself (promoted); anything else is another digest.
         self.main_id: str | None = None
         self.latest_id: str | None = None
+        self.pulls: list[str] = []
         self.tagged: list[tuple[str, str]] = []
         self.untagged: list[tuple[str, str]] = []
         self.removed: list[str] = []
@@ -259,7 +261,6 @@ class FakePodman:
                 CANDIDATE_ID,
                 self.candidate_revision,
                 version=self.candidate_version,
-                digest=self.candidate_digest,
             )
         if key in self.revisions:
             return self._ref(key, self.revisions[key])
@@ -270,24 +271,25 @@ class FakePodman:
         image_id: str,
         revision: str,
         version: str | None = None,
-        digest: str | None = None,
     ) -> ImageRef:
         labels = {"org.opencontainers.image.revision": revision}
         if version is not None:
             labels["org.opencontainers.image.version"] = version
         return ImageRef(
             id=image_id,
-            digest=digest,
+            digest=None,
             tags=(f"{IMAGE}:latest",),
             labels=labels,
         )
 
     async def pull(self, reference: str) -> str:
-        if (":gated-" in reference or reference.endswith(":main")) and not self.gated:
+        # Staging pulls by digest and never by tag: a tag is a pointer anyone
+        # who can push may move.
+        self.pulls.append(reference)
+        if reference != f"{IMAGE}@{DIGEST}":
             raise PodmanError(f"{reference}: manifest unknown")
-        moved = {f"{IMAGE}:main": self.main_id, f"{IMAGE}:latest": self.latest_id}.get(reference)
-        self.by_ref[reference] = moved or CANDIDATE_ID
-        return moved or CANDIDATE_ID
+        self.by_ref[reference] = CANDIDATE_ID
+        return CANDIDATE_ID
 
     async def tag(self, name: str, reference: str) -> None:
         if self.fail_tag_on and self.fail_tag_on in reference:
@@ -321,6 +323,34 @@ class FakePodman:
 
     def latest_points_at(self) -> str:
         return self.by_ref[f"{IMAGE}:latest"]
+
+
+class FakeSignatures:
+    """The registry's tags and the fleet signature, read off the fake podman's switches."""
+
+    def __init__(self, podman: FakePodman) -> None:
+        self.podman = podman
+        #: The reason verify refuses with, or None for a signed digest.
+        self.refusal: str | None = None
+        self.verified: list[tuple[str, str, str]] = []
+
+    async def resolve(self, image: str, tag: str) -> str | None:
+        del image
+        podman = self.podman
+        if tag.startswith("gated-"):
+            return DIGEST if podman.gated else None
+        if tag == "main":
+            if not podman.gated:
+                return None
+            return DIGEST if podman.main_id is None else OTHER_DIGEST
+        if tag == "latest":
+            return OTHER_DIGEST if podman.latest_id else DIGEST
+        return None
+
+    async def verify(self, image: str, digest: str, repo: str) -> None:
+        self.verified.append((image, digest, repo))
+        if self.refusal is not None:
+            raise SignatureError(self.refusal)
 
 
 class FakeSystemd:
@@ -419,6 +449,7 @@ class World:
     def __init__(self, state: Path, *tickets: Ticket, registry: Registry | None = None) -> None:
         self.rt = FakeRt(*tickets)
         self.podman = FakePodman()
+        self.signatures = FakeSignatures(self.podman)
         self.systemd = FakeSystemd(self.podman)
         self.systemd.state_dir = state
         self.nagios = FakeNagios()
@@ -441,6 +472,7 @@ class World:
             clients=Clients(
                 rt=self.rt,
                 podman=self.podman,
+                signatures=self.signatures,
                 systemd=self.systemd,
                 nagios=self.nagios,
                 probes=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
@@ -1422,50 +1454,78 @@ async def test_a_deployed_ticket_records_the_version_and_the_digest(tmp_path: Pa
     await world.drain()
     published = "\n".join(text for _, text in world.rt.comments)
     assert "2.34.0" in published
-    assert "sha256:0f1e2d3c4b5a6978" in published
+    assert f"fleet-signed digest {DIGEST}" in published
+    assert world.signatures.verified == [(IMAGE, DIGEST, SERVICE.repo)]
+    assert world.podman.pulls == [f"{IMAGE}@{DIGEST}"]
 
 
-@pytest.mark.parametrize(
-    ("version", "digest"),
-    [
-        (None, None),
-        (None, "sha256:0f1e2d3c4b5a6978"),
-        ("2.34.0", None),
-    ],
-)
-async def test_a_missing_label_says_so_rather_than_printing_none(
-    tmp_path: Path, version: str | None, digest: str | None
-) -> None:
-    """Each field independently, including the two mixed cases.
-
-    Both are optional on a real image and for different reasons: a build
-    outside the pipeline sets no version, and a locally built image has no
-    registry digest. Testing only the all-or-none cases would hide a
-    regression that fell back to one field's value for both -- Gatehouse's
-    point, and the fields are independent, so the test has to be too.
+@pytest.mark.parametrize("version", [None, "2.34.0"])
+async def test_a_missing_label_says_so_rather_than_printing_none(tmp_path: Path, version: str | None) -> None:
+    """The version label is optional on a real image: a build outside the pipeline sets none.
 
     `None` on a ticket reads as a bug in the robot rather than a fact about
-    the image, which is why the absence is spelled out in words.
+    the image, which is why the absence is spelled out in words. The digest
+    is no longer optional: it is the verified one, from the registry.
     """
     world = World(tmp_path, ticket())
     world.podman.candidate_version = version
-    world.podman.candidate_digest = digest
     await world.drain()
     published = "\n".join(text for _, text in world.rt.comments)
     assert f"version {version or 'unlabelled'}" in published
-    assert f"digest {digest or 'none reported'}" in published
+    assert f"fleet-signed digest {DIGEST}" in published
     assert "None" not in published
 
 
-async def test_a_gated_digest_deploys_although_its_label_names_the_pr_head(tmp_path: Path) -> None:
-    """Build once per PR (RT#1550): the label is the PR head, the ticket the merge."""
+async def test_a_signed_gated_digest_deploys_by_digest(tmp_path: Path) -> None:
+    """Build once per PR (RT#1550): gated-<commit> promoted and signed deploys."""
+    world = World(tmp_path, ticket())
+    world.podman.gated = True
+    await world.drain()
+    assert world.podman.pulls == [f"{IMAGE}@{DIGEST}"]
+    assert not any(ref.startswith(f"{IMAGE}:gated-") for _, ref in world.podman.untagged)
+    assert world.systemd.restarts
+    assert world.rt.said(f"is running {WANTED[:7]} (built from {WANTED[:12]}")
+
+
+async def test_a_gated_digest_labelled_for_another_commit_is_refused(tmp_path: Path) -> None:
     world = World(tmp_path, ticket())
     world.podman.gated = True
     world.podman.candidate_revision = OTHER
+    report = await world.drain()
+    assert report.outcome == OUTCOME_REFUSED
+    assert not world.systemd.restarts
+    assert world.rt.said("could not stage acquacotta")
+    assert world.rt.said("labelled")
+    assert world.rt.status() == ["stalled"]
+
+
+async def test_an_unsigned_image_is_refused_and_nothing_is_pulled(tmp_path: Path) -> None:
+    for gated in (False, True):
+        world = World(tmp_path / str(gated), ticket())
+        world.podman.gated = gated
+        world.signatures.refusal = f"{IMAGE}@{DIGEST} has no signature"
+        report = await world.drain()
+        assert report.outcome == OUTCOME_REFUSED
+        assert not world.systemd.restarts
+        assert world.podman.pulls == []
+        assert world.rt.said("could not stage acquacotta")
+        assert world.rt.said("has no signature")
+        assert world.rt.status() == ["stalled"]
+        assert not world.rt.said("Deployed.")
+        assert world.podman.latest_points_at() == OUTGOING_ID
+        assert not world.attempts.was_rolled_back("acquacotta", WANTED)
+
+
+async def test_an_unpromoted_gated_image_is_not_verified_and_waits(tmp_path: Path) -> None:
+    world = World(tmp_path, ticket(age_seconds=120))
+    world.podman.gated = True
+    world.podman.main_id = "elsewhere"
+    world.podman.latest_id = "elsewhere"
+    world.signatures.refusal = "would refuse if asked"
     await world.drain()
-    assert (CANDIDATE_ID, f"{IMAGE}:gated-{WANTED}") in world.podman.untagged
-    assert world.systemd.restarts
-    assert world.rt.said(f"is running {WANTED[:7]} (built from {OTHER[:12]}")
+    assert world.signatures.verified == []
+    assert not world.systemd.restarts
+    assert world.rt.said("Waiting for a build")
 
 
 async def test_an_unmerged_pull_request_head_is_refused(tmp_path: Path) -> None:

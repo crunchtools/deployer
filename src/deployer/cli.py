@@ -64,11 +64,13 @@ from . import __version__
 from .attempts import AttemptLog
 from .hold import Hold, HoldStore, MissingGuardError, require_guard
 from .nagios import NagiosCommands, NagiosCredentials, NagiosError, write_status
+from .oci import RegistryReader
 from .lock import AlreadyRunning, only_one
 from .podman import PodmanError, PodmanImages
 from .registry import Registry, RegistryError, Service, load_registry
 from .rollback import RollbackError, roll_back
 from .rt import RtClient, RtCredentials, RtError
+from .signature import SignatureVerifier
 from .runner import (
     OUTCOME_COULD_NOT_RUN,
     ImageHost,
@@ -436,12 +438,20 @@ async def _drain(
         PodmanImages() as podman,
         SystemdUnits(_units(registry)) as systemd,
         NagiosCommands(nagios_credentials) as nagios,
+        RegistryReader() as images,
         httpx.AsyncClient() as probes,
     ):
         runner = Runner(
             registry=registry,
             state_dir=state,
-            clients=Clients(rt=rt, podman=podman, systemd=systemd, nagios=nagios, probes=probes),
+            clients=Clients(
+                rt=rt,
+                podman=podman,
+                systemd=systemd,
+                nagios=nagios,
+                signatures=SignatureVerifier(images),
+                probes=probes,
+            ),
             queue=env.get(QUEUE_ENV) or "Deploy",
             dry_run=args.dry_run,
         )
