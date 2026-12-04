@@ -58,8 +58,13 @@ class SignatureError(Exception):
 class ManifestReader(Protocol):
     """The registry reads verification needs: :class:`deployer.oci.RegistryReader`."""
 
-    async def manifest_bytes(self, image: str, reference: str) -> tuple[str, bytes] | None: ...
-    async def blob(self, image: str, digest: str) -> bytes: ...
+    async def manifest_bytes(self, image: str, reference: str) -> tuple[str, bytes] | None:
+        """The digest and bytes of the manifest ``reference`` names, or None when it is absent."""
+        ...
+
+    async def blob(self, image: str, digest: str) -> bytes:
+        """The blob ``digest`` names, checked against it; OciError when unreadable or mismatched."""
+        ...
 
 
 class SignatureVerifier:

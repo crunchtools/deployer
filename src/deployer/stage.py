@@ -41,10 +41,9 @@ something quietly.
    revision label is the ticket's commit (promote signs nothing else). Tag it
    ``candidate-<revision>``; its digest is what the ticket is told.
 
-Nothing is pulled by tag, so the local ``:latest`` never moves while staging.
-So the local ``:latest`` is where it started, so a ticket that is
-refused, waiting, or abandoned half-way cannot turn an unrelated
-``Restart=always`` crash into a deploy. The candidate is reachable only by a
+Nothing is pulled by tag, so the local ``:latest`` never moves while
+staging, and a ticket that is refused, waiting, or abandoned half-way cannot
+turn an unrelated ``Restart=always`` crash into a deploy. The candidate is reachable only by a
 tag nothing else uses, and deploying is the single later act of moving
 ``:latest`` onto it.
 """
@@ -96,8 +95,13 @@ class ImageOps(Protocol):
 class Signatures(Protocol):
     """Registry reads and signature checks: :class:`deployer.signature.SignatureVerifier`."""
 
-    async def resolve(self, image: str, tag: str) -> str | None: ...
-    async def verify(self, image: str, digest: str, repo: str) -> None: ...
+    async def resolve(self, image: str, tag: str) -> str | None:
+        """The digest ``image:tag`` names now, or None when the registry has no such tag."""
+        ...
+
+    async def verify(self, image: str, digest: str, repo: str) -> None:
+        """Return only if the fleet key signed ``image@digest`` for ``repo``; else raise SignatureError."""
+        ...
 
 
 class UnitOps(Protocol):
