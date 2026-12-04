@@ -75,3 +75,14 @@ file = "deploy/systemd/cve-enqueue.crunchtools.com.service"
 evidence = "ExecStart=/usr/bin/podman run --rm --name cve-enqueue.crunchtools.com"
 status = "not-a-bug"
 reason = "the capability boundary binds the deployer process and package ('no module exposes such a verb'), not systemd's ExecStart; this podman run is the host launching the oneshot, as deployer's own unit does, and the process inside holds no socket and no caps so it cannot touch a container"
+
+# a2369: cryptography verifies the fleet signature in-process. uv.lock is
+# committed and already pins it (cryptography 50.0.2), and the Containerfile
+# installs only from `uv export --frozen`, so S1's lockfile rule holds.
+[[findings]]
+agent = "constitution"
+category = "constitution"
+file = "pyproject.toml"
+evidence = "\"cryptography>=46\""
+status = "not-a-bug"
+reason = "uv.lock is committed and pins cryptography 50.0.2; the Containerfile installs only from `uv export --frozen`, so the build installs exactly the locked version"

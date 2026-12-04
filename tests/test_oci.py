@@ -7,6 +7,7 @@ no credential and is not repeated for every request.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -250,3 +251,87 @@ async def test_a_token_realm_on_another_host_is_refused() -> None:
         with pytest.raises(OciError, match="is not on quay.io"):
             await r.image(IMAGE)
     assert not any("elsewhere" in url for url in seen)
+
+
+def digest_of(content: bytes) -> str:
+    return "sha256:" + hashlib.sha256(content).hexdigest()
+
+
+async def test_manifest_bytes_digest_is_computed_not_taken_from_the_header() -> None:
+    content = b'{"schemaVersion": 2}'
+    lying = httpx.Response(200, content=content, headers={"Docker-Content-Digest": AMD})
+    handler, seen = serving({f"{BASE}/manifests/latest": lying})
+    async with reader(handler) as r:
+        assert await r.manifest_bytes(IMAGE, "latest") == (digest_of(content), content)
+    assert OCI_INDEX in seen[0].headers["Accept"]
+
+
+async def test_manifest_bytes_of_an_index_is_the_index_itself() -> None:
+    doc = index(("linux", "amd64", AMD))
+    content = json.dumps(doc).encode()
+    handler, seen = serving({f"{BASE}/manifests/latest": httpx.Response(200, content=content)})
+    async with reader(handler) as r:
+        assert await r.manifest_bytes(IMAGE, "latest") == (digest_of(content), content)
+    assert len(seen) == 1
+
+
+async def test_manifest_bytes_of_an_absent_manifest_is_none() -> None:
+    handler, _ = serving({})
+    async with reader(handler) as r:
+        assert await r.manifest_bytes(IMAGE, "sha256-" + "a" * 64 + ".sig") is None
+
+
+async def test_manifest_bytes_other_failures_are_still_errors() -> None:
+    handler, _ = serving({f"{BASE}/manifests/latest": httpx.Response(500)})
+    async with reader(handler) as r:
+        with pytest.raises(OciError, match="HTTP 500"):
+            await r.manifest_bytes(IMAGE, "latest")
+
+
+async def test_a_digest_reference_that_serves_other_bytes_is_an_error() -> None:
+    content = b"what the registry served"
+    wanted = digest_of(b"what was asked for")
+    handler, _ = serving({f"{BASE}/manifests/{wanted}": httpx.Response(200, content=content)})
+    async with reader(handler) as r:
+        with pytest.raises(OciError, match="whose digest is"):
+            await r.manifest_bytes(IMAGE, wanted)
+
+
+async def test_a_digest_reference_that_serves_matching_bytes_passes() -> None:
+    content = b"exactly this"
+    wanted = digest_of(content)
+    handler, _ = serving({f"{BASE}/manifests/{wanted}": httpx.Response(200, content=content)})
+    async with reader(handler) as r:
+        assert await r.manifest_bytes(IMAGE, wanted) == (wanted, content)
+
+
+async def test_a_blob_is_returned_when_it_hashes_to_its_digest() -> None:
+    content = b"payload bytes"
+    wanted = digest_of(content)
+    handler, _ = serving({f"{BASE}/blobs/{wanted}": httpx.Response(200, content=content)})
+    async with reader(handler) as r:
+        assert await r.blob(IMAGE, wanted) == content
+
+
+async def test_a_blob_that_does_not_hash_to_its_digest_is_an_error() -> None:
+    wanted = digest_of(b"what was asked for")
+    handler, _ = serving({f"{BASE}/blobs/{wanted}": httpx.Response(200, content=b"something else")})
+    async with reader(handler) as r:
+        with pytest.raises(OciError, match="does not hash to it"):
+            await r.blob(IMAGE, wanted)
+
+
+async def test_a_missing_blob_is_an_error() -> None:
+    handler, _ = serving({})
+    async with reader(handler) as r:
+        with pytest.raises(OciError, match="HTTP 404"):
+            await r.blob(IMAGE, AMD)
+
+
+@pytest.mark.parametrize("wanted", ["sha512:" + "a" * 128, "md5:abc", "sha256:short", "latest"])
+async def test_a_blob_digest_that_is_not_sha256_is_refused_without_a_request(wanted: str) -> None:
+    handler, seen = serving({})
+    async with reader(handler) as r:
+        with pytest.raises(OciError, match="not a sha256 digest"):
+            await r.blob(IMAGE, wanted)
+    assert seen == []

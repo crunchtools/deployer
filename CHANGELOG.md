@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- A deploy verifies the fleet's cosign signature before anything runs. Staging resolves `gated-<commit>` (or, with no gated tag, `:latest`) to a digest, and a promoted digest must carry the fleet key's signature for the service's own `repo=`. That digest is pulled by digest, never by tag, so a tag moved after the check changes nothing. A gated image must also be labelled with the ticket's commit. An unsigned digest, one signed by another key or for another repository, or a mislabelled one is refused, and the ticket is stalled with the reason. The "Deployed." comment names the signed digest. Promotion is read as digests from the registry, so staging no longer pulls `:main` or `:latest` and never moves the local `:latest` (a2369).
+
 ### Changed
 
 - ci.yml's `gate` job gains `id-token: write`, so sdlc's scott-rules check can ask the Ashigaru Desk whether Scott approved a fenced rule change (a2271).
