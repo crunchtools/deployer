@@ -19,8 +19,10 @@
 # then renamed. The deployer checks the PGDMP header and a modification time
 # from this run, and rotates dumps only after a deploy holds.
 #
-# Dumped as `rotv`, the role that owns the application's objects, against
-# database `rotv`, both named rather than taken from the container's defaults.
+# Dumped as `postgres` over the socket in /run/postgresql, against database
+# `rotv`, all named rather than taken from the container's defaults. The image
+# sets PGHOST=localhost, and over TCP postgres has no password since the
+# lock-down; only the socket admits it (a2180).
 #
 # REQUISITE, NOT REQUIRES, AND ON PURPOSE. If rootsofthevalley.org is not
 # running, this unit fails at once instead of starting it. "No dump, no
@@ -62,4 +64,4 @@ UMask=0077
 # exceeds the row's timeout, so systemd always ends a hung dump first.
 TimeoutStartSec=240
 ExecStartPre=/usr/bin/mkdir -p -m 0700 /var/lib/deployer/dumps/rootsofthevalley.org
-ExecStart=/bin/sh -c 'set -e; d=/var/lib/deployer/dumps/rootsofthevalley.org; p="$d/.%i.partial"; /usr/bin/podman exec rootsofthevalley.org /usr/pgsql-17/bin/pg_dump -Fc -U rotv -d rotv > "$p"; /usr/bin/podman exec -i rootsofthevalley.org /usr/pgsql-17/bin/pg_restore -l < "$p" > /dev/null; mv "$p" "$d/%i.dump"'
+ExecStart=/bin/sh -c 'set -e; d=/var/lib/deployer/dumps/rootsofthevalley.org; p="$d/.%i.partial"; /usr/bin/podman exec rootsofthevalley.org /usr/pgsql-17/bin/pg_dump -Fc -h /run/postgresql -U postgres -d rotv > "$p"; /usr/bin/podman exec -i rootsofthevalley.org /usr/pgsql-17/bin/pg_restore -l < "$p" > /dev/null; mv "$p" "$d/%i.dump"'
