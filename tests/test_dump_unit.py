@@ -49,9 +49,9 @@ def test_a_good_run_stays_loaded_for_the_deployer_to_see() -> None:
     assert directives()["Service"]["remainafterexit"] == "yes"
 
 
-def test_it_dumps_as_the_app_owner() -> None:
+def test_it_dumps_over_the_socket_as_postgres() -> None:
     command = directives()["Service"]["execstart"]
-    assert "pg_dump -Fc -U rotv -d rotv" in command
+    assert "pg_dump -Fc -h /run/postgresql -U postgres -d rotv" in command
 
 
 def script(tmp_path: Path) -> list[str]:
